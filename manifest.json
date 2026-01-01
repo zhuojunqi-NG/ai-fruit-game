@@ -1,0 +1,16 @@
+{
+  "name": "AI 切水果",
+  "short_name": "切水果",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#1a1a1a",
+  "theme_color": "#1a1a1a",
+  "orientation": "landscape",
+  "icons": [
+    {
+      "src": "https://cdn-icons-png.flaticon.com/512/1155/1155253.png", 
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

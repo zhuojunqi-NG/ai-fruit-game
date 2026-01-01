@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>AI 切水果 V3 (PWA离线版)</title>
+    
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#1a1a1a">
+    <link rel="apple-touch-icon" href="https://cdn-icons-png.flaticon.com/512/1155/1155253.png">
+
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body { margin: 0; padding: 0; overflow: hidden; background-color: #1a1a1a; font-family: 'Segoe UI', sans-serif; touch-action: none; }
+        #game-container { position: relative; width: 100vw; height: 100vh; }
+        .input_video { display: none; } 
+        .output_canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: block; }
+        
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; display: flex; flex-direction: column; justify-content: space-between; }
+        #top-bar { display: flex; justify-content: space-between; padding: 20px 40px; color: white; text-shadow: 0 0 10px #000; font-weight: bold; font-size: 28px; }
+        #timer { color: #ffeb3b; }
+        #score { color: #00ffcc; }
+
+        #loading { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; background: rgba(0,0,0,0.8); padding: 30px; border-radius: 15px; text-align: center; border: 2px solid #00ffcc; }
+        #game-over { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0,0,0,0.95); color: white; padding: 50px; border-radius: 20px; text-align: center; pointer-events: auto; z-index: 99; border: 2px solid #ff4757; min-width: 300px; }
+        
+        button { background: linear-gradient(45deg, #ff4757, #ff6b81); border: none; color: white; padding: 15px 40px; font-size: 24px; margin-top: 30px; cursor: pointer; border-radius: 50px; font-weight: bold; }
+        button:active { transform: scale(0.95); }
+    </style>
+</head>
+<body>
+
+<div id="game-container">
+    <video class="input_video"></video>
+    <canvas class="output_canvas"></canvas>
+    
+    <div id="ui-layer">
+        <div id="top-bar">
+            <div id="score">分数: 0</div>
+            <div id="timer">时间: 60</div>
+        </div>
+    </div>
+
+    <div id="loading">
+        <div style="margin-bottom:10px; font-size: 24px;">⚡ 正在初始化 AI...</div>
+        <div style="font-size:14px; color:#aaa;">首次加载需要下载模型，请稍候</div>
+    </div>
+
+    <div id="game-over">
+        <h1 style="margin:0 0 20px; font-size:48px; color:#ff4757;">时间到!</h1>
+        <h2 id="final-score">最终得分: 0</h2>
+        <button onclick="restartGame()">重新挑战</button>
+    </div>
+</div>
+
+<script>
+    // --- PWA 注册逻辑 ---
+    if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('./sw.js')
+                .then(reg => console.log('Service Worker 注册成功'))
+                .catch(err => console.log('Service Worker 注册失败', err));
+        });
+    }
+
+    // --- 游戏核心变量 ---
+    const videoElement = document.querySelector('.input_video');
+    const canvasElement = document.querySelector('.output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const timerEl = document.getElementById('timer');
+    const loadingEl = document.getElementById('loading');
+    const gameOverEl = document.getElementById('game-over');
+
+    let state = { score: 0, timeLeft: 60, isActive: false, isGameOver: false, frameCount: 0 };
+    canvasElement.width = window.innerWidth;
+    canvasElement.height = window.innerHeight;
+
+    const CONFIG = {
+        HIT_RADIUS: 60, MAX_HANDS: 4, GRAVITY: 0.25, FRUIT_SPAWN_RATE: 35, GAME_DURATION: 60
+    };
+
+    let fruits = [];
+    let particles = [];
+
+    // --- 智能手势追踪 (防抖动/防混合) ---
+    class HandTracker {
+        constructor() {
+            this.hands = []; 
+            this.nextId = 0;
+            this.colors = ['#00ffff', '#ff0055', '#ffff00', '#00ff00'];
+        }
+
+        update(detectedPoints) {
+            let matchedIndices = new Set();
+            let newHandState = [];
+
+            detectedPoints.forEach(point => {
+                let closest = null;
+                let minDist = 250; 
+
+                this.hands.forEach((hand, index) => {
+                    if (matchedIndices.has(index)) return;
+                    const dist = Math.hypot(hand.x - point.x, hand.y - point.y);
+                    if (dist < minDist) {
+                        minDist = dist;
+                        closest = { hand: hand, index: index };
+                    }
+                });
+
+                if (closest) {
+                    const h = closest.hand;
+                    h.x = point.x; h.y = point.y;
+                    h.trail.push({x: point.x, y: point.y});
+                    if (h.trail.length > 10) h.trail.shift();
+                    matchedIndices.add(closest.index);
+                    newHandState.push(h);
+                } else {
+                    newHandState.push({
+                        id: this.nextId++,
+                        x: point.x, y: point.y,
+                        color: this.colors[this.nextId % this.colors.length],
+                        trail: [{x: point.x, y: point.y}]
+                    });
+                }
+            });
+            this.hands = newHandState;
+        }
+    }
+    const handTracker = new HandTracker();
+
+    // --- 游戏对象 ---
+    class Fruit {
+        constructor() {
+            this.radius = 45;
+            this.x = Math.random() * (canvasElement.width - 100) + 50;
+            this.y = canvasElement.height + this.radius;
+            this.vx = (Math.random() - 0.5) * 12; 
+            this.vy = -(Math.random() * 8 + 15);
+            this.rotation = 0;
+            this.isBomb = Math.random() < 0.2;
+            this.emoji = this.isBomb ? '💣' : ['🍉','🍊','🍎','🥝','🍌','🍇'][Math.floor(Math.random()*6)];
+            this.active = true;
+        }
+        update() {
+            this.x += this.vx; this.y += this.vy; this.vy += CONFIG.GRAVITY;
+            this.rotation += 0.1;
+            if (this.y > canvasElement.height + this.radius) this.active = false;
+        }
+        draw(ctx) {
+            ctx.save(); ctx.translate(this.x, this.y); ctx.rotate(this.rotation);
+            ctx.font = "80px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+            ctx.fillText(this.emoji, 0, 10); ctx.restore();
+        }
+    }
+
+    class Particle {
+        constructor(x, y, color) {
+            this.x = x; this.y = y; this.color = color;
+            this.vx = (Math.random() - 0.5) * 15; this.vy = (Math.random() - 0.5) * 15; this.life = 1.0;
+        }
+        update() { this.x += this.vx; this.y += this.vy; this.vy += CONFIG.GRAVITY; this.life -= 0.04; }
+        draw(ctx) {
+            ctx.globalAlpha = this.life; ctx.fillStyle = this.color;
+            ctx.beginPath(); ctx.arc(this.x, this.y, Math.random()*6+2, 0, Math.PI*2); ctx.fill();
+            ctx.globalAlpha = 1.0;
+        }
+    }
+
+    // --- 游戏逻辑 ---
+    function updateGameLogic() {
+        if (!state.isActive) return;
+        state.frameCount++;
+
+        if (state.frameCount % 60 === 0) {
+            state.timeLeft--;
+            timerEl.innerText = "时间: " + state.timeLeft;
+            if (state.timeLeft <= 0) endGame();
+        }
+
+        if (state.frameCount % CONFIG.FRUIT_SPAWN_RATE === 0) fruits.push(new Fruit());
+
+        for (let i = fruits.length - 1; i >= 0; i--) {
+            let f = fruits[i];
+            f.update();
+            
+            let hit = false;
+            for (const hand of handTracker.hands) {
+                if (Math.hypot(hand.x - f.x, hand.y - f.y) < (f.radius + CONFIG.HIT_RADIUS)) {
+                    hit = true; break;
+                }
+            }
+
+            if (hit) {
+                if (f.isBomb) {
+                    state.score = Math.max(0, state.score - 50);
+                    createExplosion(f.x, f.y, '#000');
+                } else {
+                    state.score += 10;
+                    createExplosion(f.x, f.y, '#fff');
+                }
+                scoreEl.innerText = "分数: " + state.score;
+                f.active = false;
+            }
+            if (!f.active) fruits.splice(i, 1);
+        }
+
+        particles.forEach((p, i) => {
+            p.update();
+            if (p.life <= 0) particles.splice(i, 1);
+        });
+    }
+
+    function drawScene() {
+        handTracker.hands.forEach(hand => {
+            // 绘制感应圈
+            canvasCtx.beginPath(); canvasCtx.arc(hand.x, hand.y, CONFIG.HIT_RADIUS, 0, Math.PI*2);
+            canvasCtx.fillStyle = hand.color; canvasCtx.globalAlpha = 0.2; canvasCtx.fill(); canvasCtx.globalAlpha = 1.0;
+            // 绘制轨迹
+            if (hand.trail.length > 1) {
+                canvasCtx.beginPath(); canvasCtx.moveTo(hand.trail[0].x, hand.trail[0].y);
+                for (let j = 1; j < hand.trail.length; j++) canvasCtx.lineTo(hand.trail[j].x, hand.trail[j].y);
+                canvasCtx.strokeStyle = hand.color; canvasCtx.lineWidth = 8; canvasCtx.lineCap = "round"; canvasCtx.stroke();
+            }
+        });
+        fruits.forEach(f => f.draw(canvasCtx));
+        particles.forEach(p => p.draw(canvasCtx));
+    }
+
+    function createExplosion(x, y, color) {
+        for (let i=0; i<12; i++) particles.push(new Particle(x, y, color));
+    }
+
+    function endGame() {
+        state.isActive = false; state.isGameOver = true;
+        document.getElementById('final-score').innerText = "最终得分: " + state.score;
+        gameOverEl.style.display = 'block';
+    }
+
+    // --- MediaPipe 初始化 ---
+    function onResults(results) {
